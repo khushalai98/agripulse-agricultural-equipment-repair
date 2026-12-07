@@ -497,6 +497,15 @@ export async function POST(req: NextRequest) {
   } catch (error) {
     const diagnosticsEnabled = process.env.NODE_ENV !== "production";
     if (error instanceof Msg91RequestError) {
+      // Log only sanitized provider diagnostics. Never log auth keys, email, OTP, reqId, or tokens.
+      console.error("[yantriq-auth] MSG91 request failed", {
+        stage: error.diagnostic.stage,
+        httpStatus: error.diagnostic.httpStatus,
+        type: error.diagnostic.type,
+        code: error.diagnostic.code,
+        message: error.diagnostic.message,
+        body: error.diagnostic.body,
+      });
       const result = NextResponse.json({
         success: false,
         error: "msg91_request_failed",
@@ -514,6 +523,11 @@ export async function POST(req: NextRequest) {
     }
     const localCode = error instanceof LocalAuthError ? error.code : "authentication_failed";
     const localMessage = error instanceof Error ? sanitizeDiagnosticText(error.message, config.authKey) : "Unexpected authentication error.";
+    console.error("[yantriq-auth] OTP handler failed", {
+      code: localCode,
+      stage: error instanceof LocalAuthError ? error.stage : "authentication.unknown",
+      message: localMessage || "No local error message.",
+    });
     const msg91Summary = error instanceof LocalAuthError ? error.provider : undefined;
     const result = NextResponse.json({
       success: false,
