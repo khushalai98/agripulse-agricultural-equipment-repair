@@ -2,6 +2,9 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { createClient, type User } from "@supabase/supabase-js";
 import { createServerClient } from "@supabase/ssr";
 import { NextRequest, NextResponse } from "next/server";
+import { isOtpAuthMode, otpModeMatches, type OtpAuthMode } from "@/lib/auth/otpMode";
+import { validateFarmerRegistration } from "@/lib/auth/farmerRegistrationValidation.mjs";
+import { isTrustedOrigin } from "@/lib/auth/trustedOrigin.mjs";
 
 export const runtime = "nodejs";
 
@@ -11,6 +14,7 @@ const RESEND_SECONDS = 10;
 const MSG91_WIDGET_API = "https://control.msg91.com/api/v5/widget";
 
 interface Msg91Diagnostic {
+  stage: string;
   httpStatus: number;
   type: string;
   code: string;
@@ -25,13 +29,14 @@ class Msg91RequestError extends Error {
 }
 
 class LocalAuthError extends Error {
-  constructor(readonly code: string, message: string, readonly provider?: Msg91Diagnostic) {
+  constructor(readonly code: string, message: string, readonly stage: string = "authentication", readonly provider?: Msg91Diagnostic) {
     super(message);
   }
 }
 
 interface OtpState {
   email: string;
+  mode: OtpAuthMode;
   reqId: string;
   expiresAt: number;
   lastSentAt: number;
@@ -68,7 +73,7 @@ function requiredSupabaseConfig(config: ReturnType<typeof requiredConfig>) {
   const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!url || !publishableKey || !serviceRoleKey) {
-    throw new Error("Supabase authentication configuration is missing.");
+    throw new LocalAuthError("supabase_config_missing", "Supabase authentication configuration is missing.", "supabase.configuration");
   }
   return { ...config, url, publishableKey, serviceRoleKey };
 }
@@ -92,7 +97,8 @@ function makeMsg91Diagnostic(
   data: Record<string, unknown> | null,
   rawBody: string,
   authKey: string,
-  redactPossibleReqId = false
+  redactPossibleReqId = false,
+  stage = "msg91.unknown"
 ): Msg91Diagnostic {
   const type = typeof data?.type === "string" ? data.type.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "unknown";
   const code = typeof data?.code === "string" || typeof data?.code === "number"
@@ -111,7 +117,7 @@ function makeMsg91Diagnostic(
         ...(rawMessage !== undefined ? { message } : {}),
       })
     : JSON.stringify({ response: sanitizeDiagnosticText(rawBody, authKey) || "Unreadable or empty response body." });
-  return { httpStatus, type, code, message, body: body.slice(0, 1200) };
+  return { stage, httpStatus, type, code, message, body: body.slice(0, 1200) };
 }
 
 function signState(state: OtpState, authKey: string): string {
@@ -133,6 +139,7 @@ function readState(req: NextRequest, authKey: string): OtpState | null {
     const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as OtpState;
     if (
       !normalizeEmail(parsed.email) ||
+      !isOtpAuthMode(parsed.mode) ||
       typeof parsed.reqId !== "string" ||
       parsed.reqId.length < 1 ||
       parsed.reqId.length > 2048 ||
@@ -168,14 +175,14 @@ async function msg91Post(
   try {
     result = JSON.parse(rawBody);
   } catch {
-    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey));
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, `msg91.${path}`));
   }
   if (!result || typeof result !== "object" || Array.isArray(result)) {
-    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey));
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, `msg91.${path}`));
   }
   const data = result as Record<string, unknown>;
   if (!response.ok || data.type !== "success" || data.hasError === true || data.code === 201 || data.code === "201") {
-    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, data, rawBody, authKey));
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, data, rawBody, authKey, false, `msg91.${path}`));
   }
   return { ...data, _httpStatus: response.status };
 }
@@ -200,6 +207,12 @@ function clearStateCookie(response: NextResponse) {
   });
 }
 
+function localDiagnostic(code: string, stage: string, message: string) {
+  return process.env.NODE_ENV !== "production"
+    ? { diagnostics: { local: { code, stage, message } } }
+    : {};
+}
+
 function createAdminClient(url: string, serviceRoleKey: string) {
   return createClient(url, serviceRoleKey, {
     auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
@@ -209,79 +222,93 @@ function createAdminClient(url: string, serviceRoleKey: string) {
 async function findUserByEmail(admin: ReturnType<typeof createAdminClient>, email: string): Promise<User | null> {
   for (let page = 1; page <= 50; page += 1) {
     const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
-    if (error) throw new Error("Supabase user lookup failed.");
+    if (error) throw new LocalAuthError("supabase_user_lookup_failed", "Supabase user lookup failed.", "supabase.user_lookup");
     const match = data.users.find((candidate) => candidate.email?.toLowerCase() === email);
     if (match) return match;
     if (data.users.length < 1000) return null;
   }
-  throw new Error("Supabase user lookup exceeded its safety bound.");
+  throw new LocalAuthError("supabase_user_lookup_limit", "Supabase user lookup exceeded its safety bound.", "supabase.user_lookup");
 }
 
-async function mapAuthenticatedProfile(
+function getFarmerProfileFields(registration: ProfileInput | undefined) {
+  const validation = validateFarmerRegistration(registration);
+  if (!validation.value) {
+    throw new LocalAuthError("registration_details_invalid", "Complete farmer registration details with valid values.", "profile.validation");
+  }
+  return {
+    full_name: validation.value.name,
+    phone: validation.value.phone,
+    village_city: validation.value.address.villageOrCity,
+    district: validation.value.address.district,
+    state: validation.value.address.state,
+    pin_code: validation.value.address.pinCode,
+  };
+}
+
+async function createFarmerAccount(
+  config: ReturnType<typeof requiredSupabaseConfig>,
+  email: string,
+  registration: ProfileInput | undefined
+) {
+  const admin = createAdminClient(config.url, config.serviceRoleKey);
+  if (await findUserByEmail(admin, email)) {
+    throw new LocalAuthError("account_exists", "An account already exists for this email. Sign in instead.", "supabase.user_lookup");
+  }
+
+  const profileFields = getFarmerProfileFields(registration);
+  const { data, error } = await admin.auth.admin.createUser({
+    email,
+    email_confirm: true,
+    user_metadata: { full_name: profileFields.full_name, phone: profileFields.phone },
+  });
+  if (error || !data.user) {
+    // A concurrent signup may have created the address after the first lookup.
+    if (await findUserByEmail(admin, email)) {
+      throw new LocalAuthError("account_exists", "An account already exists for this email. Sign in instead.", "supabase.user_lookup");
+    }
+    throw new LocalAuthError("supabase_user_create_failed", "Supabase user creation failed.", "supabase.user_create");
+  }
+
+  const { error: profileError } = await admin.from("profiles").upsert(
+    { id: data.user.id, role: "farmer", ...profileFields },
+    { onConflict: "id" }
+  );
+  if (profileError) {
+    // Do not leave a half-registered account that cannot complete signup.
+    const { error: cleanupError } = await admin.auth.admin.deleteUser(data.user.id);
+    if (cleanupError) {
+      throw new LocalAuthError("supabase_profile_rollback_failed", "Profile creation failed and account cleanup needs administrator attention.", "supabase.profile_rollback");
+    }
+    throw new LocalAuthError("supabase_profile_create_failed", "Supabase profile creation failed.", "supabase.profile_create");
+  }
+}
+
+async function createAuthenticatedLoginSession(
   req: NextRequest,
   config: ReturnType<typeof requiredSupabaseConfig>,
   email: string,
-  isSignup: boolean,
-  registration: ProfileInput | undefined,
   cookieChanges: Array<{ name: string; value: string; options?: any }>
 ) {
   const admin = createAdminClient(config.url, config.serviceRoleKey);
   let user = await findUserByEmail(admin, email);
-  let created = false;
-  const safeName = typeof registration?.name === "string" ? registration.name.trim().slice(0, 120) : "";
-  const rawPhone = typeof registration?.phone === "string" ? registration.phone.replace(/\D/g, "") : "";
-  const phone = rawPhone.length === 12 && rawPhone.startsWith("91") ? rawPhone.slice(2) : rawPhone;
-  if (phone && !/^[6-9]\d{9}$/.test(phone)) throw new Error("Invalid profile details.");
-  const address = registration?.address;
-  const profileFields = {
-    full_name: safeName || null,
-    phone: phone || null,
-    village_city: typeof address?.villageOrCity === "string" ? address.villageOrCity.trim().slice(0, 120) || null : null,
-    district: typeof address?.district === "string" ? address.district.trim().slice(0, 120) || null : null,
-    state: typeof address?.state === "string" ? address.state.trim().slice(0, 120) || null : null,
-    pin_code: typeof address?.pinCode === "string" ? address.pinCode.replace(/\D/g, "").slice(0, 6) || null : null,
-  };
-
-  if (!user) {
-    if (!isSignup || !safeName || !phone || !profileFields.village_city || !profileFields.district || !profileFields.state || !/^\d{6}$/.test(profileFields.pin_code || "")) {
-      throw new Error("Complete farmer registration details are required.");
-    }
-    const { data, error } = await admin.auth.admin.createUser({
-      email,
-      email_confirm: true,
-      user_metadata: { full_name: profileFields.full_name, phone: profileFields.phone },
-    });
-    if (error || !data.user) {
-      user = await findUserByEmail(admin, email);
-      if (!user) throw new Error("Supabase user creation failed.");
-    } else {
-      user = data.user;
-      created = true;
-    }
-  }
+  if (!user) throw new LocalAuthError("account_not_found", "No registered account was found. Register first.", "supabase.user_lookup");
   if (!user.email_confirmed_at) {
     const { data, error } = await admin.auth.admin.updateUserById(user.id, { email_confirm: true });
-    if (error || !data.user) throw new Error("Supabase email confirmation failed.");
+    if (error || !data.user) throw new LocalAuthError("supabase_email_confirm_failed", "Supabase email confirmation failed.", "supabase.user_confirm");
     user = data.user;
   }
 
   const { data: existingProfile, error: profileReadError } = await admin
     .from("profiles")
-    .select("id, role, full_name, phone, village_city, district, state, pin_code")
+    .select("id")
     .eq("id", user.id)
     .maybeSingle();
-  if (profileReadError) throw new Error("Supabase profile lookup failed.");
-  if (created) {
-    const { error } = await admin.from("profiles").upsert(
-      { id: user.id, role: "farmer", ...profileFields },
-      { onConflict: "id" }
-    );
-    if (error) throw new Error("Supabase profile creation failed.");
-  }
+  if (profileReadError) throw new LocalAuthError("supabase_profile_read_failed", "Supabase profile lookup failed.", "supabase.profile_lookup");
+  if (!existingProfile) throw new LocalAuthError("supabase_profile_missing", "Supabase profile was not found for this account.", "supabase.profile_lookup");
 
   const { data: linkData, error: linkError } = await admin.auth.admin.generateLink({ type: "magiclink", email });
   const tokenHash = linkData?.properties?.hashed_token;
-  if (linkError || !tokenHash) throw new Error("Supabase sign-in token generation failed.");
+  if (linkError || !tokenHash) throw new LocalAuthError("supabase_link_create_failed", "Supabase sign-in token generation failed.", "supabase.magic_link");
 
   const sessionClient = createServerClient(config.url, config.publishableKey, {
     cookies: {
@@ -294,7 +321,7 @@ async function mapAuthenticatedProfile(
     type: "magiclink",
   });
   if (sessionError || !authData.session || !authData.user || authData.user.id !== user.id) {
-    throw new Error("Supabase session exchange failed.");
+    throw new LocalAuthError("supabase_session_exchange_failed", "Supabase session exchange failed.", "supabase.session_exchange");
   }
 
   const { data: profile, error: sessionProfileError } = await sessionClient
@@ -302,7 +329,7 @@ async function mapAuthenticatedProfile(
     .select("id, role, full_name, phone, village_city, district, state, pin_code")
     .eq("id", authData.user.id)
     .single();
-  if (sessionProfileError || !profile) throw new Error("Authenticated profile lookup failed.");
+  if (sessionProfileError || !profile) throw new LocalAuthError("authenticated_profile_lookup_failed", "Authenticated profile lookup failed.", "supabase.authenticated_profile");
 
   const role = profile.role === "technician" ? "technician" : "farmer";
   const name = profile.full_name || email;
@@ -313,7 +340,7 @@ async function mapAuthenticatedProfile(
     role,
     name,
     nameHi: name,
-    isNewUser: created,
+    isNewUser: false,
     address: {
       villageOrCity: profile.village_city || "",
       district: profile.district || "",
@@ -327,15 +354,25 @@ async function mapAuthenticatedProfile(
     user: userProfile,
     createdAt: new Date().toISOString(),
     expiresAt: new Date((authData.session.expires_at || Math.floor(Date.now() / 1000 + 3600)) * 1000).toISOString(),
-    isNewUser: created,
-    requestedSignup: isSignup,
+    isNewUser: false,
   };
 }
 
 export async function POST(req: NextRequest) {
-  const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(req.url).origin) {
+  if (!isTrustedOrigin(req.headers.get("origin"), req.url, process.env.YANTRIQ_TRUSTED_ORIGINS)) {
     return NextResponse.json({ success: false, error: "forbidden" }, { status: 403 });
+  }
+
+  let body: any;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ success: false, error: "invalid_request" }, { status: 400 });
+  }
+  if (body?.action === "cancel") {
+    const result = NextResponse.json({ success: true });
+    clearStateCookie(result);
+    return result;
   }
 
   let config: ReturnType<typeof requiredConfig>;
@@ -345,13 +382,20 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: false, error: "auth_not_configured" }, { status: 503 });
   }
 
+  let otpProviderVerified = false;
   try {
-    const body = await req.json();
     const action = body?.action;
 
     if (action === "send") {
       const email = normalizeEmail(body?.email);
       if (!email) return NextResponse.json({ success: false, error: "invalid_email" }, { status: 400 });
+      const mode = body?.mode;
+      if (!isOtpAuthMode(mode)) {
+        return NextResponse.json({ success: false, error: "invalid_mode", ...localDiagnostic("invalid_auth_mode", "local.otp_request", "Choose signup or login before requesting an OTP.") }, { status: 400 });
+      }
+      if (mode === "register" && !validateFarmerRegistration(body?.registrationDetails).value) {
+        return NextResponse.json({ success: false, error: "registration_details_invalid", ...localDiagnostic("registration_details_invalid", "local.profile_validation", "Complete every farmer registration field with valid values.") }, { status: 400 });
+      }
       const response = await msg91Post("sendOtp", config.authKey, { widgetId: config.widgetId, identifier: email });
       const reqId = typeof response.message === "string" ? response.message : typeof response.reqId === "string" ? response.reqId : "";
       if (!reqId || reqId.length > 2048) {
@@ -360,11 +404,12 @@ export async function POST(req: NextRequest) {
           response,
           JSON.stringify(response),
           config.authKey,
-          true
+          true,
+          "msg91.sendOtp"
         );
-        throw new LocalAuthError("reqid_missing", "The successful MSG91 response did not include a usable reqId.", diagnostic);
+        throw new LocalAuthError("reqid_missing", "The successful MSG91 response did not include a usable reqId.", "msg91.sendOtp", diagnostic);
       }
-      const state: OtpState = { email, reqId, expiresAt: Date.now() + OTP_TTL_SECONDS * 1000, lastSentAt: Date.now() };
+      const state: OtpState = { email, mode, reqId, expiresAt: Date.now() + OTP_TTL_SECONDS * 1000, lastSentAt: Date.now() };
       const result = NextResponse.json({
         success: true,
         expiresInSeconds: OTP_TTL_SECONDS,
@@ -376,43 +421,73 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "resend") {
+      const email = normalizeEmail(body?.email);
+      if (!email) return NextResponse.json({ success: false, error: "invalid_email" }, { status: 400 });
+      const mode = body?.mode;
+      if (!isOtpAuthMode(mode)) {
+        return NextResponse.json({ success: false, error: "invalid_mode", ...localDiagnostic("invalid_auth_mode", "local.otp_resend", "Choose signup or login before resending an OTP.") }, { status: 400 });
+      }
+      if (mode === "register" && !validateFarmerRegistration(body?.registrationDetails).value) {
+        return NextResponse.json({ success: false, error: "registration_details_invalid", ...localDiagnostic("registration_details_invalid", "local.profile_validation", "Complete every farmer registration field with valid values.") }, { status: 400 });
+      }
       const state = readState(req, config.authKey);
-      if (!state) return NextResponse.json({ success: false, error: "otp_expired" }, { status: 400 });
+      if (!state) return NextResponse.json({ success: false, error: "otp_expired", ...localDiagnostic("otp_state_invalid", "local.otp_state", "OTP request state is missing, invalid, expired, or no longer matches the active server configuration.") }, { status: 400 });
+      if (state.email !== email || !otpModeMatches(state.mode, mode)) {
+        return NextResponse.json({ success: false, error: "otp_mode_mismatch", ...localDiagnostic("otp_mode_mismatch", "local.otp_resend", "The pending OTP belongs to a different email or authentication flow. Request a new code in the intended flow.") }, { status: 409 });
+      }
       const waitSeconds = Math.max(0, Math.ceil((state.lastSentAt + RESEND_SECONDS * 1000 - Date.now()) / 1000));
-      if (waitSeconds > 0) return NextResponse.json({ success: false, error: "resend_too_soon", retryAfterSeconds: waitSeconds }, { status: 429 });
+      if (waitSeconds > 0) return NextResponse.json({ success: false, error: "resend_too_soon", retryAfterSeconds: waitSeconds, ...localDiagnostic("resend_too_soon", "local.resend_limit", "The configured resend interval has not elapsed yet.") }, { status: 429 });
       await msg91Post("retryOtp", config.authKey, { widgetId: config.widgetId, reqId: state.reqId });
       const updated = { ...state, lastSentAt: Date.now() };
-      const result = NextResponse.json({ success: true, resendAfterSeconds: RESEND_SECONDS, expiresInSeconds: Math.max(0, Math.floor((state.expiresAt - Date.now()) / 1000)) });
+      const result = NextResponse.json({ success: true, mode: state.mode, resendAfterSeconds: RESEND_SECONDS, expiresInSeconds: Math.max(0, Math.floor((state.expiresAt - Date.now()) / 1000)) });
       setStateCookie(result, signState(updated, config.authKey), Math.max(1, Math.floor((state.expiresAt - Date.now()) / 1000)));
       return result;
     }
 
     if (action === "verify") {
       const state = readState(req, config.authKey);
-      if (!state) return NextResponse.json({ success: false, error: "otp_expired" }, { status: 400 });
+      if (!state) return NextResponse.json({ success: false, error: "otp_expired", ...localDiagnostic("otp_state_invalid", "local.otp_state", "OTP request state is missing, invalid, expired, or no longer matches the active server configuration.") }, { status: 400 });
+      const mode = body?.mode;
+      if (!isOtpAuthMode(mode)) {
+        return NextResponse.json({ success: false, error: "invalid_mode", ...localDiagnostic("invalid_auth_mode", "local.otp_verify", "The request must include the selected signup or login mode.") }, { status: 400 });
+      }
+      if (!otpModeMatches(state.mode, mode)) {
+        return NextResponse.json({ success: false, error: "otp_mode_mismatch", ...localDiagnostic("otp_mode_mismatch", "local.otp_mode", "The OTP was requested for a different authentication mode. Request a new code in the intended mode.") }, { status: 409 });
+      }
       const otp = typeof body?.otp === "string" ? body.otp : "";
-      if (!/^\d{4}$/.test(otp)) return NextResponse.json({ success: false, error: "invalid_otp" }, { status: 400 });
+      if (!/^\d{4}$/.test(otp)) return NextResponse.json({ success: false, error: "invalid_otp", ...localDiagnostic("invalid_otp_format", "local.otp_input", "A four-digit code is required.") }, { status: 400 });
+      const registration = state.mode === "register"
+        ? validateFarmerRegistration(body?.registrationDetails)
+        : undefined;
+      if (registration && !registration.value) {
+        return NextResponse.json({ success: false, error: "registration_details_invalid", ...localDiagnostic("registration_details_invalid", "local.profile_validation", "Complete every farmer registration field with valid values.") }, { status: 400 });
+      }
 
       const verification = await msg91Post("verifyOtp", config.authKey, { widgetId: config.widgetId, reqId: state.reqId, otp });
+      // MSG91 consumes this request ID once it accepts the OTP. Never leave a
+      // retryable cookie behind if a later verification/session step fails.
+      otpProviderVerified = true;
       const accessToken = typeof verification.message === "string" ? verification.message : "";
-      if (!accessToken || accessToken.length > 20000) return NextResponse.json({ success: false, error: "otp_verification_failed" }, { status: 401 });
+      if (!accessToken || accessToken.length > 20000) {
+        throw new LocalAuthError("msg91_access_token_missing", "MSG91 verification did not return a usable access token.", "msg91.verifyOtp");
+      }
       const verified = await msg91Post("verifyAccessToken", config.authKey, { "access-token": accessToken }, "body");
       const verifiedEmail = normalizeEmail(verified.message);
       if (!verifiedEmail || verifiedEmail !== state.email) {
-        return NextResponse.json({ success: false, error: "verified_email_mismatch" }, { status: 401 });
+        throw new LocalAuthError("verified_email_mismatch", "MSG91 token verification did not confirm the requested email.", "msg91.verifyAccessToken");
+      }
+
+      const supabaseConfig = requiredSupabaseConfig(config);
+      if (state.mode === "register") {
+        await createFarmerAccount(supabaseConfig, verifiedEmail, registration?.value);
+        const result = NextResponse.json({ success: true, registrationComplete: true });
+        clearStateCookie(result);
+        return result;
       }
 
       const cookieChanges: Array<{ name: string; value: string; options?: any }> = [];
-      const supabaseConfig = requiredSupabaseConfig(config);
-      const session = await mapAuthenticatedProfile(
-        req,
-        supabaseConfig,
-        verifiedEmail,
-        body?.mode === "register",
-        body?.registrationDetails as ProfileInput | undefined,
-        cookieChanges
-      );
-      const result = NextResponse.json({ success: true, session, isNewUser: session.isNewUser });
+      const session = await createAuthenticatedLoginSession(req, supabaseConfig, verifiedEmail, cookieChanges);
+      const result = NextResponse.json({ success: true, session });
       for (const cookie of cookieChanges) result.cookies.set(cookie.name, cookie.value, cookie.options);
       clearStateCookie(result);
       return result;
@@ -422,29 +497,39 @@ export async function POST(req: NextRequest) {
   } catch (error) {
     const diagnosticsEnabled = process.env.NODE_ENV !== "production";
     if (error instanceof Msg91RequestError) {
-      return NextResponse.json({
+      const result = NextResponse.json({
         success: false,
         error: "msg91_request_failed",
         ...(diagnosticsEnabled ? {
           diagnostics: {
-            local: { code: "msg91_rejected", message: "MSG91 rejected the request; see sanitized provider details." },
+            local: { code: "msg91_rejected", stage: error.diagnostic.stage, message: "MSG91 rejected the request; see sanitized provider details." },
             msg91: error.diagnostic,
           },
         } : {}),
       }, { status: 502 });
+      const alreadyVerified = error.diagnostic.stage === "msg91.verifyOtp"
+        && (error.diagnostic.code === "703" || /already verified/i.test(error.diagnostic.message));
+      if (otpProviderVerified || alreadyVerified) clearStateCookie(result);
+      return result;
     }
     const localCode = error instanceof LocalAuthError ? error.code : "authentication_failed";
     const localMessage = error instanceof Error ? sanitizeDiagnosticText(error.message, config.authKey) : "Unexpected authentication error.";
     const msg91Summary = error instanceof LocalAuthError ? error.provider : undefined;
-    return NextResponse.json({
+    const result = NextResponse.json({
       success: false,
       error: localCode === "authentication_failed" ? "authentication_failed" : localCode,
       ...(diagnosticsEnabled ? {
         diagnostics: {
-          local: { code: localCode, message: localMessage || "No local error message." },
+          local: {
+            code: localCode,
+            stage: error instanceof LocalAuthError ? error.stage : "authentication.unknown",
+            message: localMessage || "No local error message.",
+          },
           ...(msg91Summary ? { msg91: msg91Summary } : {}),
         },
       } : {}),
     }, { status: 502 });
+    if (otpProviderVerified) clearStateCookie(result);
+    return result;
   }
 }

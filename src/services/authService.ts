@@ -1,5 +1,8 @@
 /** Supabase-backed authentication helpers for the YANTRIQ client. */
 
+import type { OtpAuthMode } from "../lib/auth/otpMode";
+import { validateFarmerRegistration } from "../lib/auth/farmerRegistrationValidation.mjs";
+
 export type UserRole = "farmer" | "technician" | "FARMER" | "TECHNICIAN";
 
 export function isTechnicianRole(role?: string): boolean {
@@ -62,6 +65,7 @@ export interface OtpRequestResult {
   phone: string;
   role: UserRole;
   expiresInSeconds?: number;
+  resendAfterSeconds?: number;
   isExistingUser: boolean;
   error?: string;
   retryAfterSeconds?: number;
@@ -69,17 +73,19 @@ export interface OtpRequestResult {
 }
 
 export interface OtpRequestDiagnostics {
-  local?: { code?: string; message?: string };
-  msg91?: { httpStatus?: number; type?: string; code?: string; message?: string };
+  local?: { code?: string; stage?: string; message?: string };
+  msg91?: { stage?: string; httpStatus?: number; type?: string; code?: string; message?: string };
 }
 
 export interface OtpVerifyResult {
   success: boolean;
   session?: AuthSession;
+  registrationComplete?: boolean;
   messageHi: string;
   messageEn: string;
   isNewUser?: boolean;
   error?: string;
+  diagnostics?: OtpRequestDiagnostics;
 }
 
 export function isValidIndianMobileNumber(phone: string): boolean {
@@ -97,6 +103,10 @@ function isValidEmail(email: string): boolean {
 }
 
 function localizedError(error: string | undefined, fallbackHi: string, fallbackEn: string) {
+  if (error === "account_exists") return { hi: "इस ईमेल से खाता पहले से मौजूद है। कृपया लॉगिन करें और नया OTP मंगाएं।", en: "An account already exists for this email. Sign in with a fresh code." };
+  if (error === "account_not_found") return { hi: "इस ईमेल से खाता नहीं मिला। पहले किसान रजिस्ट्रेशन करें।", en: "No account was found for this email. Register first." };
+  if (error === "registration_details_invalid") return { hi: "कृपया रजिस्ट्रेशन के सभी विवरण सही ढंग से भरें।", en: "Complete all farmer registration fields with valid values." };
+  if (error === "otp_mode_mismatch") return { hi: "यह OTP दूसरे फ़्लो के लिए था। कृपया सही फ़्लो चुनकर नया OTP मंगाएं।", en: "This code belongs to a different flow. Choose the correct flow and request a new code." };
   if (error === "resend_too_soon") return { hi: "कृपया OTP दोबारा भेजने से पहले कुछ सेकंड प्रतीक्षा करें।", en: "Please wait before requesting another code." };
   if (error === "otp_expired") return { hi: "OTP की समय सीमा समाप्त हो गई है। कृपया नया OTP मंगाएं।", en: "The code expired. Please request a new one." };
   if (error === "invalid_email") return { hi: "कृपया मान्य ईमेल पता दर्ज करें।", en: "Enter a valid email address." };
@@ -133,9 +143,15 @@ function readOtpDiagnostics(value: unknown): OtpRequestDiagnostics | undefined {
       ? value.local.code
       : undefined;
     const message = sanitizeDiagnosticMessage(value.local.message);
-    if (code || message) diagnostics.local = { code, message };
+    const stage = typeof value.local.stage === "string" && /^[a-zA-Z][a-zA-Z0-9_.-]{1,64}$/.test(value.local.stage)
+      ? value.local.stage
+      : undefined;
+    if (code || stage || message) diagnostics.local = { code, stage, message };
   }
   if (isRecord(value.msg91)) {
+    const stage = typeof value.msg91.stage === "string" && /^msg91\.[a-zA-Z][a-zA-Z0-9_-]{1,32}$/.test(value.msg91.stage)
+      ? value.msg91.stage
+      : undefined;
     const status = typeof value.msg91.httpStatus === "number" && Number.isInteger(value.msg91.httpStatus)
       && value.msg91.httpStatus >= 100 && value.msg91.httpStatus <= 599
       ? value.msg91.httpStatus
@@ -148,51 +164,86 @@ function readOtpDiagnostics(value: unknown): OtpRequestDiagnostics | undefined {
       ? String(value.msg91.code)
       : undefined;
     const message = sanitizeDiagnosticMessage(value.msg91.message);
-    if (status || type || code || message) diagnostics.msg91 = { httpStatus: status, type, code, message };
+    if (stage || status || type || code || message) diagnostics.msg91 = { stage, httpStatus: status, type, code, message };
   }
 
   return diagnostics.local || diagnostics.msg91 ? diagnostics : undefined;
 }
 
-export async function requestOtp(email: string): Promise<OtpRequestResult> {
+export async function requestOtp(email: string, mode: OtpAuthMode, registrationDetails?: RegistrationInput): Promise<OtpRequestResult> {
   const normalizedEmail = email.trim().toLowerCase();
   if (!isValidEmail(normalizedEmail)) {
     return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "invalid_email", messageHi: "कृपया मान्य ईमेल पता दर्ज करें।", messageEn: "Enter a valid email address." };
+  }
+  const validatedRegistration = mode === "register" ? validateFarmerRegistration(registrationDetails) : undefined;
+  if (validatedRegistration && !validatedRegistration.value) {
+    return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "registration_details_invalid", messageHi: "कृपया रजिस्ट्रेशन के सभी विवरण सही ढंग से भरें।", messageEn: "Complete all farmer registration fields with valid values." };
   }
   try {
     const response = await fetch("/api/auth/otp", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "send", email: normalizedEmail }),
+      body: JSON.stringify({ action: "send", email: normalizedEmail, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
     });
     const data = await response.json();
     if (!response.ok || !data.success) {
       const copy = localizedError(data.error, "ईमेल पर OTP भेजा नहीं जा सका। कृपया पुनः प्रयास करें।", "Could not send the email code. Please try again.");
       return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_send_failed", retryAfterSeconds: data.retryAfterSeconds, diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
     }
-    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, messageHi: `OTP ${normalizedEmail} पर भेजा गया है।`, messageEn: `A verification code was sent to ${normalizedEmail}.` };
+    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: `OTP ${normalizedEmail} पर भेजा गया है।`, messageEn: `A verification code was sent to ${normalizedEmail}.` };
   } catch {
     return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please check your connection." };
   }
 }
 
-export async function resendOtp(): Promise<OtpRequestResult> {
+export async function resendOtp(email: string, mode: OtpAuthMode, registrationDetails?: RegistrationInput): Promise<OtpRequestResult> {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!isValidEmail(normalizedEmail)) {
+    return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "invalid_email", messageHi: "कृपया मान्य ईमेल पता दर्ज करें।", messageEn: "Enter a valid email address." };
+  }
+  const validatedRegistration = mode === "register" ? validateFarmerRegistration(registrationDetails) : undefined;
+  if (validatedRegistration && !validatedRegistration.value) {
+    return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "registration_details_invalid", messageHi: "कृपया रजिस्ट्रेशन के सभी विवरण सही ढंग से भरें।", messageEn: "Complete all farmer registration fields with valid values." };
+  }
+
   try {
     const response = await fetch("/api/auth/otp", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "resend" }),
+      body: JSON.stringify({ action: "resend", email: normalizedEmail, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
     });
     const data = await response.json();
     if (!response.ok || !data.success) {
+      // An expired/missing signed OTP state cannot be retried: MSG91 retry
+      // requires the original reqId. Start a fresh send to obtain a new reqId
+      // and a new server-side expiry window instead.
+      if (data.error === "otp_expired") {
+        return requestOtp(normalizedEmail, mode, validatedRegistration?.value);
+      }
       const copy = localizedError(data.error, "OTP दोबारा भेजा नहीं जा सका।", "Could not resend the verification code.");
-      return { success: false, phone: "", role: "farmer", isExistingUser: false, error: data.error || "otp_resend_failed", retryAfterSeconds: data.retryAfterSeconds, messageHi: copy.hi, messageEn: copy.en };
+      return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_resend_failed", retryAfterSeconds: data.retryAfterSeconds, diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
     }
-    return { success: true, phone: "", role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, messageHi: "OTP दोबारा भेज दिया गया है।", messageEn: "The verification code was resent." };
+    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: "OTP दोबारा भेजने का अनुरोध स्वीकार हुआ है। ईमेल जांचें।", messageEn: "The resend request was accepted. Check your email." };
   } catch {
-    return { success: false, phone: "", role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please try again." };
+    return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please try again." };
+  }
+}
+
+/** Abandon the browser's pending OTP request without verifying or resending it. */
+export async function cancelPendingOtp(): Promise<boolean> {
+  try {
+    const response = await fetch("/api/auth/otp", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "cancel" }),
+    });
+    const data = await response.json();
+    return response.ok && data.success === true;
+  } catch {
+    return false;
   }
 }
 
@@ -207,17 +258,29 @@ export async function verifyOtp(
   if (!/^\d{4}$/.test(otp)) {
     return { success: false, error: "invalid_format", messageHi: "कृपया 4 अंकों का OTP दर्ज करें।", messageEn: "Enter the 4-digit verification code." };
   }
+  const validatedRegistration = mode === "register" ? validateFarmerRegistration(registrationDetails) : undefined;
+  if (validatedRegistration && !validatedRegistration.value) {
+    return { success: false, error: "registration_details_invalid", messageHi: "कृपया रजिस्ट्रेशन के सभी विवरण सही ढंग से भरें।", messageEn: "Complete all farmer registration fields with valid values." };
+  }
   try {
     const response = await fetch("/api/auth/otp", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "verify", otp, mode, registrationDetails }),
+      body: JSON.stringify({ action: "verify", otp, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
     });
     const data = await response.json();
+    if (response.ok && data.success === true && data.registrationComplete === true) {
+      return {
+        success: true,
+        registrationComplete: true,
+        messageHi: "रजिस्ट्रेशन पूरा हुआ। अब लॉगिन में नया OTP मंगाकर प्रवेश करें।",
+        messageEn: "Registration is complete. Sign in with a fresh verification code.",
+      };
+    }
     if (!response.ok || !data.success || !data.session?.user) {
       const copy = localizedError(data.error, "OTP सत्यापन विफल हुआ। कृपया कोड जांचें और पुनः प्रयास करें।", "Verification failed. Check the code and try again.");
-      return { success: false, error: data.error || "verification_failed", messageHi: copy.hi, messageEn: copy.en };
+      return { success: false, error: data.error || "verification_failed", diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
     }
     return { success: true, session: data.session, isNewUser: data.isNewUser === true, messageHi: `नमस्ते, ${data.session.user.name} 👋`, messageEn: "Login successful." };
   } catch {

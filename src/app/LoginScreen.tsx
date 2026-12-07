@@ -26,6 +26,7 @@ import {
   AuthSession,
   requestOtp,
   resendOtp,
+  cancelPendingOtp,
   verifyOtp,
   registerNewTechnician,
   cleanPhoneNumber,
@@ -33,9 +34,28 @@ import {
   RegistrationInput,
   OtpRequestDiagnostics,
 } from "@/services/authService";
+import { INDIA_DISTRICTS_BY_STATE, INDIA_STATE_OPTIONS } from "@/lib/auth/indiaAdministrativeDivisions.mjs";
+import { firstFarmerRegistrationError, validateFarmerRegistration } from "@/lib/auth/farmerRegistrationValidation.mjs";
 import { LanguageCode, t, SUPPORTED_LANGUAGES } from "@/i18n";
 import VoiceHelpAssistant from "@/components/VoiceHelpAssistant";
 import { VoiceHelpScreenContext, VoiceAssistantStatus } from "@/types/voiceAssistant";
+
+function farmerRegistrationErrorMessage(code: string | undefined): string {
+  switch (code) {
+    case "name_required": return "कृपया अपना पूरा नाम दर्ज करें।";
+    case "name_too_long": return "नाम 120 अक्षरों से अधिक नहीं होना चाहिए।";
+    case "mobile_invalid": return "भारत का मान्य 10 अंकों का मोबाइल नंबर दर्ज करें, जो 6 से 9 के बीच के अंक से शुरू हो।";
+    case "village_required": return "कृपया गाँव या शहर दर्ज करें।";
+    case "village_too_long": return "गाँव या शहर का नाम 120 अक्षरों से अधिक नहीं होना चाहिए।";
+    case "state_required": return "कृपया राज्य या केंद्र शासित प्रदेश चुनें।";
+    case "state_invalid": return "कृपया सूची से मान्य राज्य या केंद्र शासित प्रदेश चुनें।";
+    case "district_required": return "कृपया ज़िला चुनें।";
+    case "district_requires_state": return "ज़िला चुनने से पहले राज्य या केंद्र शासित प्रदेश चुनें।";
+    case "district_invalid": return "चुना गया ज़िला इस राज्य या केंद्र शासित प्रदेश का नहीं है।";
+    case "pin_invalid": return "भारत का छह अंकों वाला PIN Code दर्ज करें।";
+    default: return "कृपया रजिस्ट्रेशन के सभी विवरण सही ढंग से भरें।";
+  }
+}
 
 interface LoginScreenProps {
   currentLanguage: LanguageCode;
@@ -88,6 +108,7 @@ export default function LoginScreen({
   const [otpSent, setOtpSent] = useState<boolean>(false);
   const [otpDigits, setOtpDigits] = useState<string[]>(["", "", "", ""]);
   const [resendCountdown, setResendCountdown] = useState<number>(0);
+  const [otpExpiryCountdown, setOtpExpiryCountdown] = useState<number>(0);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Feedback, Alerts & Errors
@@ -116,6 +137,8 @@ export default function LoginScreen({
   const [techArea, setTechArea] = useState<string>("नागपुर ग्रामीण - ब्लॉक 1");
 
   const otpInputRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const verifyInFlightRef = useRef(false);
+  const resendInFlightRef = useRef(false);
 
   // Resend countdown timer effect
   useEffect(() => {
@@ -125,6 +148,14 @@ export default function LoginScreen({
     }, 1000);
     return () => clearInterval(timer);
   }, [resendCountdown]);
+
+  useEffect(() => {
+    if (otpExpiryCountdown <= 0) return;
+    const timer = setInterval(() => {
+      setOtpExpiryCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [otpExpiryCountdown]);
 
   // Audio guidance voice synthesis
   const handleToggleAudio = () => {
@@ -180,7 +211,7 @@ export default function LoginScreen({
           const transcript = event.results[0][0].transcript;
           const digits = transcript.replace(/\D/g, "");
           if (digits.length >= 10) {
-            setMobileNumber(digits.slice(0, 10));
+            setMobileNumber(digits);
             setInfoMessage(`🎙️ आवाज़ पहचानी गई: ${digits.slice(0, 10)}`);
           } else {
             setErrorMessage("आवाज़ स्पष्ट नहीं सुनाई दी। कृपया 10 अंकों का मोबाइल नंबर बोलें या टाइप करें।");
@@ -207,6 +238,48 @@ export default function LoginScreen({
   };
 
   // Handle Send OTP
+  const handleAuthModeChange = async (nextMode: "register" | "login") => {
+    if (isSubmitting || nextMode === authMode) return;
+    setErrorMessage(null);
+    setOtpDiagnostics(undefined);
+
+    if (otpSent) {
+      setIsSubmitting(true);
+      const canceled = await cancelPendingOtp();
+      setIsSubmitting(false);
+      if (!canceled) {
+        setErrorMessage("लंबित OTP प्रक्रिया रद्द नहीं हो सकी। कृपया फिर प्रयास करें।");
+        return;
+      }
+      setOtpSent(false);
+      setOtpDigits(["", "", "", ""]);
+      setResendCountdown(0);
+      setOtpExpiryCountdown(0);
+      setInfoMessage(null);
+    }
+
+    setAuthMode(nextMode);
+  };
+
+  const handleChangeEmail = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    const canceled = await cancelPendingOtp();
+    setIsSubmitting(false);
+    if (!canceled) {
+      setErrorMessage("लंबित OTP प्रक्रिया रद्द नहीं हो सकी। कृपया फिर प्रयास करें।");
+      return;
+    }
+    setOtpSent(false);
+    setOtpDigits(["", "", "", ""]);
+    setEmail("");
+    setResendCountdown(0);
+    setOtpExpiryCountdown(0);
+    setErrorMessage(null);
+    setOtpDiagnostics(undefined);
+    setInfoMessage(null);
+  };
+
   const handleSendOtp = async () => {
     setErrorMessage(null);
     setInfoMessage(null);
@@ -224,45 +297,32 @@ export default function LoginScreen({
       return;
     }
 
-    // Validate registration fields if in registration mode
+    let registrationDetails: RegistrationInput | undefined;
     if (authMode === "register") {
-      if (!fullName.trim()) {
-        setErrorMessage("कृपया अपना पूरा नाम दर्ज करें।");
+      registrationDetails = {
+        name: fullName,
+        phone: mobileNumber,
+        address: { villageOrCity, district, state: stateName, pinCode },
+      };
+      const validation = validateFarmerRegistration(registrationDetails);
+      if (!validation.value) {
+        setErrorMessage(farmerRegistrationErrorMessage(firstFarmerRegistrationError(validation.errors)));
         return;
       }
-      if (!villageOrCity.trim()) {
-        setErrorMessage("कृपया अपना पता (गाँव या शहर) दर्ज करें।");
-        return;
-      }
-      // Auto-fill district and state if omitted
-      if (!district.trim()) {
-        setDistrict(villageOrCity.trim());
-      }
-      if (!stateName.trim()) {
-        setStateName("महाराष्ट्र");
-      }
-      if (selectedRole === "technician" && techSelectedSkills.length === 0) {
-        setTechSelectedSkills(["Tractor", "Mechanical"]);
-      }
-    }
-
-    if (authMode === "register") {
-      const cleaned = cleanPhoneNumber(mobileNumber);
-      if (!isValidIndianMobileNumber(cleaned)) {
-        setErrorMessage("कृपया मान्य 10 अंकों का संपर्क मोबाइल नंबर दर्ज करें।");
-        return;
-      }
+      registrationDetails = validation.value;
     }
 
     setIsSubmitting(true);
     try {
-      const res = await requestOtp(email.trim());
+      const res = await requestOtp(email.trim(), authMode, registrationDetails);
       setIsSubmitting(false);
 
       if (res.success) {
         setOtpSent(true);
         setIsExistingUser(res.isExistingUser);
-        setResendCountdown(10);
+        setOtpDigits(["", "", "", ""]);
+        setResendCountdown(res.resendAfterSeconds ?? 10);
+        setOtpExpiryCountdown(res.expiresInSeconds ?? 15 * 60);
         setInfoMessage(res.messageHi);
         // Pre-fill first digit focus
         setTimeout(() => {
@@ -279,17 +339,45 @@ export default function LoginScreen({
   };
 
   const handleResendOtp = async () => {
+    if (resendInFlightRef.current || isSubmitting) return;
     setErrorMessage(null);
+    setInfoMessage(null);
     setOtpDiagnostics(undefined);
+
+    let registrationDetails: RegistrationInput | undefined;
+    if (authMode === "register") {
+      registrationDetails = {
+        name: fullName,
+        phone: mobileNumber,
+        address: { villageOrCity, district, state: stateName, pinCode },
+      };
+      const validation = validateFarmerRegistration(registrationDetails);
+      if (!validation.value) {
+        setErrorMessage(farmerRegistrationErrorMessage(firstFarmerRegistrationError(validation.errors)));
+        return;
+      }
+      registrationDetails = validation.value;
+    }
+
+    resendInFlightRef.current = true;
     setIsSubmitting(true);
-    const res = await resendOtp();
-    setIsSubmitting(false);
-    if (res.success) {
-      setResendCountdown(10);
-      setInfoMessage(res.messageHi);
-    } else {
-      setErrorMessage(res.messageHi || "OTP दोबारा भेजने में समस्या आई।");
-      setOtpDiagnostics(res.diagnostics);
+    try {
+      const res = await resendOtp(email.trim(), authMode, registrationDetails);
+      if (res.success) {
+        setOtpDigits(["", "", "", ""]);
+        setResendCountdown(res.resendAfterSeconds ?? 10);
+        setOtpExpiryCountdown(res.expiresInSeconds ?? 15 * 60);
+        setInfoMessage(res.messageHi);
+        setTimeout(() => otpInputRefs.current[0]?.focus(), 100);
+      } else {
+        setErrorMessage(res.messageHi || "OTP दोबारा भेजने में समस्या आई।");
+        setOtpDiagnostics(res.diagnostics);
+      }
+    } catch {
+      setErrorMessage("नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।");
+    } finally {
+      resendInFlightRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -330,7 +418,9 @@ export default function LoginScreen({
 
   // Handle Verify OTP and Complete Login
   const handleVerifyAndLogin = async () => {
+    if (verifyInFlightRef.current || isSubmitting) return;
     setErrorMessage(null);
+    setOtpDiagnostics(undefined);
     const fullOtp = otpDigits.join("");
 
     if (fullOtp.length !== 4) {
@@ -338,33 +428,45 @@ export default function LoginScreen({
       return;
     }
 
+    let registrationDetails: RegistrationInput | undefined;
+    if (authMode === "register") {
+      registrationDetails = {
+        name: fullName,
+        phone: mobileNumber,
+        address: { villageOrCity, district, state: stateName, pinCode },
+      };
+      const validation = validateFarmerRegistration(registrationDetails);
+      if (!validation.value) {
+        setErrorMessage(farmerRegistrationErrorMessage(firstFarmerRegistrationError(validation.errors)));
+        return;
+      }
+      registrationDetails = validation.value;
+    }
+
+    verifyInFlightRef.current = true;
     setIsSubmitting(true);
     try {
-      const registrationDetails: RegistrationInput | undefined =
-        authMode === "register"
-          ? {
-              name: fullName.trim() || (selectedRole === "farmer" ? "किसान साथी" : "टेक्नीशियन मित्र"),
-              phone: cleanPhoneNumber(mobileNumber),
-              address: {
-                villageOrCity: villageOrCity.trim() || "नागपुर",
-                district: district.trim() || villageOrCity.trim() || "नागपुर",
-                state: stateName.trim() || "महाराष्ट्र",
-                pinCode: pinCode.trim() || undefined,
-              },
-            }
-          : undefined;
-
       const res = await verifyOtp(email.trim(), selectedRole, fullOtp, registrationDetails, authMode);
-      setIsSubmitting(false);
 
-      if (res.success && res.session) {
+      if (res.success && res.registrationComplete) {
+        setOtpSent(false);
+        setOtpDigits(["", "", "", ""]);
+        setResendCountdown(0);
+        setOtpExpiryCountdown(0);
+        setIsExistingUser(true);
+        setAuthMode("login");
+        setInfoMessage(res.messageHi);
+      } else if (res.success && res.session) {
         onLoginSuccess(res.session);
       } else {
+        setOtpDiagnostics(res.diagnostics);
         setErrorMessage(res.messageHi || "गलत OTP दर्ज किया गया है। कृपया पुनः प्रयास करें।");
       }
     } catch {
-      setIsSubmitting(false);
       setErrorMessage("नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें या थोड़ी देर बाद प्रयास करें।");
+    } finally {
+      verifyInFlightRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -655,11 +757,9 @@ export default function LoginScreen({
             <button
               type="button"
               id="modeRegisterBtn"
-              onClick={() => {
-                setAuthMode("register");
-                setErrorMessage(null);
-              }}
-              className={`flex-1 h-10 flex items-center justify-center gap-1.5 text-center text-xs sm:text-sm font-bold rounded-lg transition-all cursor-pointer ${
+              disabled={isSubmitting}
+              onClick={() => void handleAuthModeChange("register")}
+              className={`flex-1 h-10 flex items-center justify-center gap-1.5 text-center text-xs sm:text-sm font-bold rounded-lg transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
                 authMode === "register"
                   ? "bg-[#165420] text-white shadow-xs"
                   : "text-[#475569] hover:text-[#0f172a]"
@@ -671,11 +771,9 @@ export default function LoginScreen({
             <button
               type="button"
               id="modeLoginBtn"
-              onClick={() => {
-                setAuthMode("login");
-                setErrorMessage(null);
-              }}
-              className={`flex-1 h-10 flex items-center justify-center gap-1.5 text-center text-xs sm:text-sm font-bold rounded-lg transition-all cursor-pointer ${
+              disabled={isSubmitting}
+              onClick={() => void handleAuthModeChange("login")}
+              className={`flex-1 h-10 flex items-center justify-center gap-1.5 text-center text-xs sm:text-sm font-bold rounded-lg transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
                 authMode === "login"
                   ? "bg-[#165420] text-white shadow-xs"
                   : "text-[#475569] hover:text-[#0f172a]"
@@ -709,7 +807,9 @@ export default function LoginScreen({
             <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
               <strong>Development diagnostics:</strong>{" "}
               {[
+                otpDiagnostics.local?.stage && `Stage ${otpDiagnostics.local.stage}`,
                 otpDiagnostics.local?.code && `Local ${otpDiagnostics.local.code}`,
+                otpDiagnostics.msg91?.stage && `Stage ${otpDiagnostics.msg91.stage}`,
                 otpDiagnostics.msg91?.httpStatus && `MSG91 HTTP ${otpDiagnostics.msg91.httpStatus}`,
                 otpDiagnostics.msg91?.type && `type ${otpDiagnostics.msg91.type}`,
                 otpDiagnostics.msg91?.code && `code ${otpDiagnostics.msg91.code}`,
@@ -740,6 +840,7 @@ export default function LoginScreen({
               <input
                 id="fullNameInput"
                 type="text"
+                required
                 value={fullName}
                 onChange={(e) => {
                   setFullName(e.target.value);
@@ -799,11 +900,10 @@ export default function LoginScreen({
                 id="mobileInput"
                 type="tel"
                 inputMode="numeric"
-                maxLength={10}
+                required
                 value={mobileNumber}
                 onChange={(e) => {
-                  const cleaned = e.target.value.replace(/\D/g, "");
-                  setMobileNumber(cleaned);
+                  setMobileNumber(e.target.value);
                   setErrorMessage(null);
                 }}
                 disabled={otpSent}
@@ -835,7 +935,7 @@ export default function LoginScreen({
             {!otpSent && (
               <p className="text-xs text-[#64748b] font-medium mt-1.5 flex items-center gap-1">
                 <Lock className="w-3.5 h-3.5 text-[#165420] flex-shrink-0" />
-                <span>मोबाइल संपर्क जानकारी है, इसका सत्यापन नहीं किया जाता।</span>
+                    <span>यह किसान का संपर्क मोबाइल नंबर है; OTP आपके ईमेल पर आता है, इस नंबर का सत्यापन नहीं होता।</span>
               </p>
             )}
           </div>
@@ -860,25 +960,9 @@ export default function LoginScreen({
                   <input
                     id="villageInput"
                     type="text"
+                    required
                     value={villageOrCity}
-                    onChange={(e) => setVillageOrCity(e.target.value)}
-                    disabled={otpSent}
-                    placeholder="जैसे: नागपुर"
-                    className="w-full h-12 px-3 bg-white border border-[#cbd5e1] text-sm font-medium rounded-xl text-[#0f172a] focus:border-[#165420] focus:ring-2 focus:ring-[#165420]/15 focus:outline-none disabled:bg-slate-100 placeholder:text-[#94a3b8] transition-all"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="districtInput" className="block text-xs font-semibold text-[#334155] mb-1">
-                    <span>ज़िला</span>{" "}
-                    <span className="font-normal text-[11px] text-[#64748b]">(District)</span>{" "}
-                    <span className="text-red-500">*</span>
-                  </label>
-                  <input
-                    id="districtInput"
-                    type="text"
-                    value={district}
-                    onChange={(e) => setDistrict(e.target.value)}
+                    onChange={(e) => { setVillageOrCity(e.target.value); setErrorMessage(null); }}
                     disabled={otpSent}
                     placeholder="जैसे: नागपुर"
                     className="w-full h-12 px-3 bg-white border border-[#cbd5e1] text-sm font-medium rounded-xl text-[#0f172a] focus:border-[#165420] focus:ring-2 focus:ring-[#165420]/15 focus:outline-none disabled:bg-slate-100 placeholder:text-[#94a3b8] transition-all"
@@ -887,19 +971,46 @@ export default function LoginScreen({
 
                 <div>
                   <label htmlFor="stateInput" className="block text-xs font-semibold text-[#334155] mb-1">
-                    <span>राज्य</span>{" "}
-                    <span className="font-normal text-[11px] text-[#64748b]">(State)</span>{" "}
+                    <span>राज्य / केंद्र शासित प्रदेश</span>{" "}
+                    <span className="font-normal text-[11px] text-[#64748b]">(State / UT)</span>{" "}
                     <span className="text-red-500">*</span>
                   </label>
-                  <input
+                  <select
                     id="stateInput"
-                    type="text"
+                    required
                     value={stateName}
-                    onChange={(e) => setStateName(e.target.value)}
+                    onChange={(e) => {
+                      setStateName(e.target.value);
+                      setDistrict("");
+                      setErrorMessage(null);
+                    }}
                     disabled={otpSent}
-                    placeholder="जैसे: महाराष्ट्र"
-                    className="w-full h-12 px-3 bg-white border border-[#cbd5e1] text-sm font-medium rounded-xl text-[#0f172a] focus:border-[#165420] focus:ring-2 focus:ring-[#165420]/15 focus:outline-none disabled:bg-slate-100 placeholder:text-[#94a3b8] transition-all"
-                  />
+                    className="w-full h-12 px-3 bg-white border border-[#cbd5e1] text-sm font-medium rounded-xl text-[#0f172a] focus:border-[#165420] focus:ring-2 focus:ring-[#165420]/15 focus:outline-none disabled:bg-slate-100 transition-all"
+                  >
+                    <option value="">राज्य / केंद्र शासित प्रदेश चुनें</option>
+                    {INDIA_STATE_OPTIONS.map((state) => <option key={state} value={state}>{state}</option>)}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="districtInput" className="block text-xs font-semibold text-[#334155] mb-1">
+                    <span>ज़िला</span>{" "}
+                    <span className="font-normal text-[11px] text-[#64748b]">(District)</span>{" "}
+                    <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    id="districtInput"
+                    required
+                    value={district}
+                    onChange={(e) => { setDistrict(e.target.value); setErrorMessage(null); }}
+                    disabled={otpSent || !stateName}
+                    className="w-full h-12 px-3 bg-white border border-[#cbd5e1] text-sm font-medium rounded-xl text-[#0f172a] focus:border-[#165420] focus:ring-2 focus:ring-[#165420]/15 focus:outline-none disabled:bg-slate-100 transition-all"
+                  >
+                    <option value="">{stateName ? "ज़िला चुनें" : "पहले राज्य / केंद्र शासित प्रदेश चुनें"}</option>
+                    {(INDIA_DISTRICTS_BY_STATE[stateName as keyof typeof INDIA_DISTRICTS_BY_STATE] || []).map((districtOption) => (
+                      <option key={districtOption} value={districtOption}>{districtOption}</option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
@@ -911,9 +1022,10 @@ export default function LoginScreen({
                     id="pinCodeInput"
                     type="text"
                     inputMode="numeric"
-                    maxLength={6}
+                    autoComplete="postal-code"
+                    required
                     value={pinCode}
-                    onChange={(e) => setPinCode(e.target.value.replace(/\D/g, ""))}
+                    onChange={(e) => { setPinCode(e.target.value); setErrorMessage(null); }}
                     disabled={otpSent}
                     placeholder="जैसे: 440001"
                     className="w-full h-12 px-3 bg-white border border-[#cbd5e1] text-sm font-medium rounded-xl text-[#0f172a] focus:border-[#165420] focus:ring-2 focus:ring-[#165420]/15 focus:outline-none disabled:bg-slate-100 placeholder:text-[#94a3b8] transition-all"
@@ -1029,13 +1141,9 @@ export default function LoginScreen({
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setOtpSent(false);
-                    setOtpDigits(["", "", "", ""]);
-                    setEmail("");
-                    setErrorMessage(null);
-                  }}
-                  className="text-xs text-[#165420] underline font-bold hover:text-black cursor-pointer"
+                  disabled={isSubmitting}
+                  onClick={() => void handleChangeEmail()}
+                  className="text-xs text-[#165420] underline font-bold hover:text-black cursor-pointer disabled:opacity-60"
                 >
                   ईमेल बदलें
                 </button>
@@ -1069,6 +1177,11 @@ export default function LoginScreen({
 
               {/* Resend Helper */}
               <div className="flex items-center justify-between text-xs sm:text-sm flex-wrap gap-2">
+                <span aria-live="polite" className={otpExpiryCountdown > 0 ? "text-slate-600" : "text-amber-700"}>
+                  {otpExpiryCountdown > 0
+                    ? `OTP वैधता: ${Math.floor(otpExpiryCountdown / 60)}:${String(otpExpiryCountdown % 60).padStart(2, "0")}`
+                    : "OTP की समय सीमा समाप्त। नया OTP मंगाएं।"}
+                </span>
                 <button
                   type="button"
                   disabled={resendCountdown > 0 || isSubmitting}

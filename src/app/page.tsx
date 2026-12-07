@@ -310,19 +310,9 @@ export default function AgriPulseApp() {
   }, []);
 
   // Multilingual System State (Section 1 & 2)
-  const [currentLanguage, setCurrentLanguage] = useState<LanguageCode>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const stored = localStorage.getItem("agripulse_preferred_lang_v1");
-        if (stored && SUPPORTED_LANGUAGES.some((l) => l.code === stored)) {
-          return stored as LanguageCode;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return "hi";
-  });
+  // Keep server rendering and the browser's first render identical. The mount
+  // effect below restores the saved preference after hydration.
+  const [currentLanguage, setCurrentLanguage] = useState<LanguageCode>("hi");
   const [isLanguageModalOpen, setIsLanguageModalOpen] = useState<boolean>(false);
   const [showMoreLanguages, setShowMoreLanguages] = useState<boolean>(false);
 
