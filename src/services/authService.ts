@@ -2,6 +2,7 @@
 
 import type { OtpAuthMode } from "../lib/auth/otpMode";
 import { validateFarmerRegistration } from "../lib/auth/farmerRegistrationValidation.mjs";
+import { sendMsg91WidgetOtp, retryMsg91WidgetOtp, verifyMsg91WidgetOtp } from "../lib/auth/msg91ClientWidget";
 
 export type UserRole = "farmer" | "technician" | "FARMER" | "TECHNICIAN";
 
@@ -184,9 +185,15 @@ export async function requestOtp(email: string, mode: OtpAuthMode, registrationD
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "send", email: normalizedEmail, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
+      body: JSON.stringify({ action: "widgetStart", email: normalizedEmail, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
     });
     const data = await response.json();
+    if (!response.ok || !data.success) {
+      const copy = localizedError(data.error, "ईमेल OTP शुरू नहीं हो सका।", "Could not start email verification.");
+      return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_start_failed", diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
+    }
+    await sendMsg91WidgetOtp(normalizedEmail);
+    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: `OTP ${normalizedEmail} पर भेजा गया है।`, messageEn: `A verification code was sent to ${normalizedEmail}.` };
     if (!response.ok || !data.success) {
       const copy = localizedError(data.error, "ईमेल पर OTP भेजा नहीं जा सका। कृपया पुनः प्रयास करें।", "Could not send the email code. Please try again.");
       return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_send_failed", retryAfterSeconds: data.retryAfterSeconds, diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
@@ -208,13 +215,8 @@ export async function resendOtp(email: string, mode: OtpAuthMode, registrationDe
   }
 
   try {
-    const response = await fetch("/api/auth/otp", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "resend", email: normalizedEmail, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
-    });
-    const data = await response.json();
+    await retryMsg91WidgetOtp();
+    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: 15 * 60, resendAfterSeconds: 15, messageHi: "OTP दोबारा भेजने का अनुरोध स्वीकार हुआ है। ईमेल जांचें।", messageEn: "The resend request was accepted. Check your email." };
     if (!response.ok || !data.success) {
       // An expired/missing signed OTP state cannot be retried: MSG91 retry
       // requires the original reqId. Start a fresh send to obtain a new reqId
@@ -263,11 +265,12 @@ export async function verifyOtp(
     return { success: false, error: "registration_details_invalid", messageHi: "कृपया रजिस्ट्रेशन के सभी विवरण सही ढंग से भरें।", messageEn: "Complete all farmer registration fields with valid values." };
   }
   try {
+    const accessToken = await verifyMsg91WidgetOtp(otp);
     const response = await fetch("/api/auth/otp", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "verify", otp, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
+      body: JSON.stringify({ action: "widgetVerify", accessToken, mode, ...(validatedRegistration?.value ? { registrationDetails: validatedRegistration.value } : {}) }),
     });
     const data = await response.json();
     if (response.ok && data.success === true && data.registrationComplete === true) {
