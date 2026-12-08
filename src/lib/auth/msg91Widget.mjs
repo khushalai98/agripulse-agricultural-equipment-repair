@@ -24,15 +24,14 @@ export function createMsg91AccessTokenVerificationRequest(authKey, accessToken) 
   if (typeof accessToken !== "string" || accessToken.length < 1 || accessToken.length > 20000) {
     throw new TypeError("MSG91 access token is required.");
   }
-  return {
-    url: MSG91_ACCESS_TOKEN_VERIFY_URL,
-    init: {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ authkey: authKey, "access-token": accessToken }),
-      cache: "no-store",
-    },
+  /** @type {RequestInit} */
+  const init = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ authkey: authKey, "access-token": accessToken }),
+    cache: "no-store",
   };
+  return { url: MSG91_ACCESS_TOKEN_VERIFY_URL, init };
 }
 
 export function isSuccessfulMsg91WidgetResponse(httpOk, data) {
