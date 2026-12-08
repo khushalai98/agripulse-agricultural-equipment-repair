@@ -11,7 +11,7 @@ export const runtime = "nodejs";
 
 const STATE_COOKIE = "yantriq_msg91_email_otp";
 const OTP_TTL_SECONDS = 15 * 60;
-const RESEND_SECONDS = 10;
+const RESEND_SECONDS = 15;
 interface Msg91Diagnostic {
   stage: string;
   httpStatus: number;
@@ -492,6 +492,9 @@ export async function POST(req: NextRequest) {
       }
       const waitSeconds = Math.max(0, Math.ceil((state.lastSentAt + RESEND_SECONDS * 1000 - Date.now()) / 1000));
       if (waitSeconds > 0) return NextResponse.json({ success: false, error: "resend_too_soon", retryAfterSeconds: waitSeconds, ...localDiagnostic("resend_too_soon", "local.resend_limit", "The configured resend interval has not elapsed yet.") }, { status: 429 });
+      if (!state.reqId) {
+        return NextResponse.json({ success: false, error: "otp_request_not_resendable", ...localDiagnostic("otp_request_not_resendable", "local.otp_resend", "This OTP was issued by the browser widget and must be resent through the widget.") }, { status: 400 });
+      }
       await msg91Post("retryOtp", config.authKey, { widgetId: config.widgetId, reqId: state.reqId });
       const updated = { ...state, lastSentAt: Date.now() };
       const result = NextResponse.json({ success: true, mode: state.mode, resendAfterSeconds: RESEND_SECONDS, expiresInSeconds: Math.max(0, Math.floor((state.expiresAt - Date.now()) / 1000)) });
