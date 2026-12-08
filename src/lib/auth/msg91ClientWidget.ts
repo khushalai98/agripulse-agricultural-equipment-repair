@@ -22,6 +22,7 @@ declare global {
 
 const SCRIPT_ID = "msg91-otp-provider";
 let widgetReady: Promise<void> | null = null;
+let activeRequestId: string | null = null;
 
 function getWidgetConfiguration(): Pick<Msg91WidgetConfiguration, "widgetId" | "tokenAuth"> {
   const widgetId = process.env.NEXT_PUBLIC_MSG91_WIDGET_ID?.trim();
@@ -146,21 +147,43 @@ function callbackPromise(invoke: (success: Msg91Callback, failure: Msg91FailureC
 
 export async function sendMsg91WidgetOtp(identifier: string): Promise<void> {
   await ensureMsg91WidgetReady();
-  await callbackPromise((success, failure) => window.sendOtp!(identifier, success, failure));
+  const result = await callbackPromise((success, failure) => window.sendOtp!(identifier, success, failure));
+  const requestId = findRequestId(result);
+  if (!requestId) throw new Error("MSG91 did not return a request ID after sending the OTP.");
+  activeRequestId = requestId;
 }
 
 export async function retryMsg91WidgetOtp(): Promise<void> {
   await ensureMsg91WidgetReady();
   // The widget is configured for Email only; MSG91's custom Web SDK channel code is "3".
-  await callbackPromise((success, failure) => window.retryOtp!("3", success, failure));
+  if (!activeRequestId) throw new Error("There is no active MSG91 OTP request to resend.");
+  await callbackPromise((success, failure) => window.retryOtp!("3", success, failure, activeRequestId!));
 }
 
 export async function verifyMsg91WidgetOtp(otp: string): Promise<string> {
   await ensureMsg91WidgetReady();
-  const result = await callbackPromise((success, failure) => window.verifyOtp!(otp, success, failure));
+  if (!activeRequestId) throw new Error("There is no active MSG91 OTP request to verify.");
+  const result = await callbackPromise((success, failure) => window.verifyOtp!(otp, success, failure, activeRequestId!));
   const token = findAccessToken(result);
   if (!token) throw new Error("MSG91 did not return an access token after OTP verification.");
+  activeRequestId = null;
   return token;
+}
+
+function findRequestId(value: unknown, depth = 0): string | null {
+  if (depth > 4 || value === null || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (const item of value) { const found = findRequestId(item, depth + 1); if (found) return found; }
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of ["message", "reqId", "requestId", "data", "response", "result"]) {
+    const candidate = record[key];
+    if (typeof candidate === "string" && candidate.length > 8 && candidate.length < 2048) return candidate;
+    const found = findRequestId(candidate, depth + 1);
+    if (found) return found;
+  }
+  return null;
 }
 
 function findAccessToken(value: unknown, depth = 0): string | null {
