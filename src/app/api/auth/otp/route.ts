@@ -4,7 +4,7 @@ import { createServerClient } from "@supabase/ssr";
 import { NextRequest, NextResponse } from "next/server";
 import { isOtpAuthMode, otpModeMatches, type OtpAuthMode } from "@/lib/auth/otpMode";
 import { validateFarmerRegistration } from "@/lib/auth/farmerRegistrationValidation.mjs";
-import { createMsg91AccessTokenVerificationRequest, isSuccessfulMsg91WidgetResponse } from "@/lib/auth/msg91Widget.mjs";
+import { createMsg91AccessTokenVerificationRequest, createMsg91WidgetRequest, isSuccessfulMsg91WidgetResponse } from "@/lib/auth/msg91Widget.mjs";
 import { isTrustedOrigin } from "@/lib/auth/trustedOrigin.mjs";
 
 export const runtime = "nodejs";
@@ -148,6 +148,28 @@ function readState(req: NextRequest, authKey: string): OtpState | null {
   } catch {
     return null;
   }
+}
+
+async function msg91Post(
+  path: string,
+  authKey: string,
+  body: Record<string, string>
+): Promise<Record<string, unknown> & { _httpStatus: number }> {
+  const request = createMsg91WidgetRequest(path, authKey, body);
+  const response = await fetch(request.url, { ...request.init, signal: AbortSignal.timeout(12000) });
+  const rawBody = await response.text();
+  let result: unknown;
+  try { result = JSON.parse(rawBody); } catch {
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, `msg91.${path}`));
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, `msg91.${path}`));
+  }
+  const data = result as Record<string, unknown>;
+  if (!isSuccessfulMsg91WidgetResponse(response.ok, data)) {
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, data, rawBody, authKey, false, `msg91.${path}`));
+  }
+  return { ...data, _httpStatus: response.status };
 }
 
 async function verifyMsg91AccessToken(accessToken: string, authKey: string): Promise<Record<string, unknown>> {
