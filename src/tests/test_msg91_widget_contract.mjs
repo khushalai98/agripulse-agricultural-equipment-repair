@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
   createMsg91WidgetRequest,
+  createMsg91AccessTokenVerificationRequest,
+  MSG91_ACCESS_TOKEN_VERIFY_URL,
   isSuccessfulMsg91WidgetResponse,
   MSG91_WIDGET_API_BASE_URL,
 } from "../lib/auth/msg91Widget.mjs";
@@ -52,6 +54,16 @@ const verifyAccessToken = createMsg91WidgetRequest("verifyAccessToken", authKey,
 assert.equal(verifyAccessToken.url, "https://api.msg91.com/api/v5/widget/verifyAccessToken");
 assert.equal(verifyAccessToken.init.headers.authkey, authKey);
 assert.deepEqual(JSON.parse(verifyAccessToken.init.body), {
+  "access-token": "test-access-token",
+});
+
+assert.equal(MSG91_ACCESS_TOKEN_VERIFY_URL, "https://control.msg91.com/api/v5/widget/verifyAccessToken");
+const accessVerification = createMsg91AccessTokenVerificationRequest(authKey, "test-access-token");
+assert.equal(accessVerification.url, MSG91_ACCESS_TOKEN_VERIFY_URL);
+assert.equal(accessVerification.init.method, "POST");
+assert.equal(accessVerification.init.headers["Content-Type"], "application/json");
+assert.deepEqual(JSON.parse(accessVerification.init.body), {
+  authkey: authKey,
   "access-token": "test-access-token",
 });
 
