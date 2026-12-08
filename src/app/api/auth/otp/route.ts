@@ -4,6 +4,7 @@ import { createServerClient } from "@supabase/ssr";
 import { NextRequest, NextResponse } from "next/server";
 import { isOtpAuthMode, otpModeMatches, type OtpAuthMode } from "@/lib/auth/otpMode";
 import { validateFarmerRegistration } from "@/lib/auth/farmerRegistrationValidation.mjs";
+import { createMsg91WidgetRequest, isSuccessfulMsg91WidgetResponse } from "@/lib/auth/msg91Widget.mjs";
 import { isTrustedOrigin } from "@/lib/auth/trustedOrigin.mjs";
 
 export const runtime = "nodejs";
@@ -11,8 +12,6 @@ export const runtime = "nodejs";
 const STATE_COOKIE = "yantriq_msg91_email_otp";
 const OTP_TTL_SECONDS = 15 * 60;
 const RESEND_SECONDS = 10;
-const MSG91_WIDGET_API = "https://control.msg91.com/api/v5/widget";
-
 interface Msg91Diagnostic {
   stage: string;
   httpStatus: number;
@@ -156,18 +155,11 @@ function readState(req: NextRequest, authKey: string): OtpState | null {
 async function msg91Post(
   path: string,
   authKey: string,
-  body: Record<string, string>,
-  authKeyPlacement: "header" | "body" = "header"
+  body: Record<string, string>
 ): Promise<Record<string, unknown> & { _httpStatus: number }> {
-  const requestBody = authKeyPlacement === "body" ? { ...body, authkey: authKey } : body;
-  const response = await fetch(`${MSG91_WIDGET_API}/${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(authKeyPlacement === "header" ? { authkey: authKey } : {}),
-    },
-    body: JSON.stringify(requestBody),
-    cache: "no-store",
+  const request = createMsg91WidgetRequest(path, authKey, body);
+  const response = await fetch(request.url, {
+    ...request.init,
     signal: AbortSignal.timeout(12000),
   });
   const rawBody = await response.text();
@@ -181,7 +173,7 @@ async function msg91Post(
     throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, `msg91.${path}`));
   }
   const data = result as Record<string, unknown>;
-  if (!response.ok || data.type !== "success" || data.hasError === true || data.code === 201 || data.code === "201") {
+  if (!isSuccessfulMsg91WidgetResponse(response.ok, data)) {
     throw new Msg91RequestError(makeMsg91Diagnostic(response.status, data, rawBody, authKey, false, `msg91.${path}`));
   }
   return { ...data, _httpStatus: response.status };
@@ -471,7 +463,7 @@ export async function POST(req: NextRequest) {
       if (!accessToken || accessToken.length > 20000) {
         throw new LocalAuthError("msg91_access_token_missing", "MSG91 verification did not return a usable access token.", "msg91.verifyOtp");
       }
-      const verified = await msg91Post("verifyAccessToken", config.authKey, { "access-token": accessToken }, "body");
+      const verified = await msg91Post("verifyAccessToken", config.authKey, { "access-token": accessToken });
       const verifiedEmail = normalizeEmail(verified.message);
       if (!verifiedEmail || verifiedEmail !== state.email) {
         throw new LocalAuthError("verified_email_mismatch", "MSG91 token verification did not confirm the requested email.", "msg91.verifyAccessToken");
