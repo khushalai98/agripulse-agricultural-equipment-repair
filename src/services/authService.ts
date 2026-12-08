@@ -194,11 +194,6 @@ export async function requestOtp(email: string, mode: OtpAuthMode, registrationD
     }
     await sendMsg91WidgetOtp(normalizedEmail);
     return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: `OTP ${normalizedEmail} पर भेजा गया है।`, messageEn: `A verification code was sent to ${normalizedEmail}.` };
-    if (!response.ok || !data.success) {
-      const copy = localizedError(data.error, "ईमेल पर OTP भेजा नहीं जा सका। कृपया पुनः प्रयास करें।", "Could not send the email code. Please try again.");
-      return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_send_failed", retryAfterSeconds: data.retryAfterSeconds, diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
-    }
-    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: `OTP ${normalizedEmail} पर भेजा गया है।`, messageEn: `A verification code was sent to ${normalizedEmail}.` };
   } catch {
     return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please check your connection." };
   }
@@ -217,17 +212,6 @@ export async function resendOtp(email: string, mode: OtpAuthMode, registrationDe
   try {
     await retryMsg91WidgetOtp();
     return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: 15 * 60, resendAfterSeconds: 15, messageHi: "OTP दोबारा भेजने का अनुरोध स्वीकार हुआ है। ईमेल जांचें।", messageEn: "The resend request was accepted. Check your email." };
-    if (!response.ok || !data.success) {
-      // An expired/missing signed OTP state cannot be retried: MSG91 retry
-      // requires the original reqId. Start a fresh send to obtain a new reqId
-      // and a new server-side expiry window instead.
-      if (data.error === "otp_expired") {
-        return requestOtp(normalizedEmail, mode, validatedRegistration?.value);
-      }
-      const copy = localizedError(data.error, "OTP दोबारा भेजा नहीं जा सका।", "Could not resend the verification code.");
-      return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_resend_failed", retryAfterSeconds: data.retryAfterSeconds, diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
-    }
-    return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: "OTP दोबारा भेजने का अनुरोध स्वीकार हुआ है। ईमेल जांचें।", messageEn: "The resend request was accepted. Check your email." };
   } catch {
     return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please try again." };
   }
