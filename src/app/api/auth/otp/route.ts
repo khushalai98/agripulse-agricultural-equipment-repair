@@ -521,6 +521,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: "registration_details_invalid", ...localDiagnostic("registration_details_invalid", "local.profile_validation", "Complete every farmer registration field with valid values.") }, { status: 400 });
       }
 
+      if (!state.reqId) {
+        return NextResponse.json({ success: false, error: "otp_request_not_verifiable", ...localDiagnostic("otp_request_not_verifiable", "local.otp_verify", "This OTP was issued by the browser widget and must be verified through the widget access-token flow.") }, { status: 400 });
+      }
       const verification = await msg91Post("verifyOtp", config.authKey, { widgetId: config.widgetId, reqId: state.reqId, otp });
       // MSG91 consumes this request ID once it accepts the OTP. Never leave a
       // retryable cookie behind if a later verification/session step fails.
