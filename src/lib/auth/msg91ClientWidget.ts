@@ -25,7 +25,7 @@ let widgetReady: Promise<void> | null = null;
 let activeRequestId: string | null = null;
 
 function getWidgetConfiguration(): Pick<Msg91WidgetConfiguration, "widgetId" | "tokenAuth"> {
-  const widgetId = process.env.NEXT_PUBLIC_MSG91_WIDGET_ID?.trim() || process.env.MSG91_WIDGET_ID?.trim();
+  const widgetId = process.env.NEXT_PUBLIC_MSG91_WIDGET_ID?.trim();
   const tokenAuth = process.env.NEXT_PUBLIC_MSG91_WIDGET_TOKEN?.trim();
   if (!widgetId || !tokenAuth) {
     throw new Error("MSG91 Web Widget configuration is missing.");
