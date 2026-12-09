@@ -23,6 +23,8 @@ declare global {
 const SCRIPT_ID = "msg91-otp-provider";
 let widgetReady: Promise<void> | null = null;
 let activeRequestId: string | null = null;
+let activeIdentifier: string | null = null;
+let activeMode: "register" | "login" | null = null;
 
 function getWidgetConfiguration(): Pick<Msg91WidgetConfiguration, "widgetId" | "tokenAuth"> {
   const widgetId = process.env.NEXT_PUBLIC_MSG91_WIDGET_ID?.trim();
@@ -145,18 +147,23 @@ function callbackPromise(invoke: (success: Msg91Callback, failure: Msg91FailureC
   });
 }
 
-export async function sendMsg91WidgetOtp(identifier: string): Promise<void> {
+export async function sendMsg91WidgetOtp(identifier: string, mode: "register" | "login"): Promise<void> {
   await ensureMsg91WidgetReady();
   const result = await callbackPromise((success, failure) => window.sendOtp!(identifier, success, failure));
   const requestId = findRequestId(result);
   if (!requestId) throw new Error("MSG91 did not return a request ID after sending the OTP.");
   activeRequestId = requestId;
+  activeIdentifier = identifier.trim().toLowerCase();
+  activeMode = mode;
 }
 
-export async function retryMsg91WidgetOtp(): Promise<void> {
+export async function retryMsg91WidgetOtp(identifier: string, mode: "register" | "login"): Promise<void> {
   await ensureMsg91WidgetReady();
   // The widget is configured for Email only; MSG91's custom Web SDK channel code is "3".
   if (!activeRequestId) throw new Error("There is no active MSG91 OTP request to resend.");
+  if (activeIdentifier !== identifier.trim().toLowerCase() || activeMode !== mode) {
+    throw new Error("The active MSG91 OTP request does not match this email and authentication flow.");
+  }
   await callbackPromise((success, failure) => window.retryOtp!("3", success, failure, activeRequestId!));
 }
 
@@ -166,8 +173,14 @@ export async function verifyMsg91WidgetOtp(otp: string): Promise<string> {
   const result = await callbackPromise((success, failure) => window.verifyOtp!(otp, success, failure, activeRequestId!));
   const token = findAccessToken(result);
   if (!token) throw new Error("MSG91 did not return an access token after OTP verification.");
-  activeRequestId = null;
+  clearMsg91WidgetOtpRequest();
   return token;
+}
+
+export function clearMsg91WidgetOtpRequest(): void {
+  activeRequestId = null;
+  activeIdentifier = null;
+  activeMode = null;
 }
 
 function findRequestId(value: unknown, depth = 0): string | null {
