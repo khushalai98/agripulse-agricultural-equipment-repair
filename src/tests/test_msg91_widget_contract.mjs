@@ -81,7 +81,9 @@ assert.throws(() => createMsg91WidgetRequest("sendOtp", "", {}), TypeError);
 
 const route = await readFile(new URL("../app/api/auth/otp/route.ts", import.meta.url), "utf8");
 assert.match(route, /createMsg91WidgetRequest\(path, authKey, body\)/);
-assert.match(route, /action === "widgetStart"/);\nassert.match(route, /action === "widgetVerify"/);\nassert.match(route, /verifyMsg91AccessToken\(accessToken, config\.authKey\)/);
+assert.match(route, /action === "widgetStart"/);
+assert.match(route, /action === "widgetVerify"/);
+assert.match(route, /verifyMsg91AccessToken\(accessToken, config\.authKey\)/);
 assert.doesNotMatch(route, /authKeyPlacement/);
 
 console.log("PASS: MSG91 Widget URLs, authkey header, send/retry/verify/access-token payloads, and HTTP-200 error rejection.");
