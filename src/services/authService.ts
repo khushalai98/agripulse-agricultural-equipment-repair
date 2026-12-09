@@ -2,7 +2,7 @@
 
 import type { OtpAuthMode } from "../lib/auth/otpMode";
 import { validateFarmerRegistration } from "../lib/auth/farmerRegistrationValidation.mjs";
-import { sendMsg91WidgetOtp, retryMsg91WidgetOtp, verifyMsg91WidgetOtp } from "../lib/auth/msg91ClientWidget";
+import { sendMsg91WidgetOtp, retryMsg91WidgetOtp, verifyMsg91WidgetOtp, clearMsg91WidgetOtpRequest } from "../lib/auth/msg91ClientWidget";
 
 export type UserRole = "farmer" | "technician" | "FARMER" | "TECHNICIAN";
 
@@ -192,7 +192,7 @@ export async function requestOtp(email: string, mode: OtpAuthMode, registrationD
       const copy = localizedError(data.error, "ईमेल OTP शुरू नहीं हो सका।", "Could not start email verification.");
       return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: data.error || "otp_start_failed", diagnostics: readOtpDiagnostics(data.diagnostics), messageHi: copy.hi, messageEn: copy.en };
     }
-    await sendMsg91WidgetOtp(normalizedEmail);
+    await sendMsg91WidgetOtp(normalizedEmail, mode);
     return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: data.expiresInSeconds, resendAfterSeconds: data.resendAfterSeconds, messageHi: `OTP ${normalizedEmail} पर भेजा गया है।`, messageEn: `A verification code was sent to ${normalizedEmail}.` };
   } catch {
     return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please check your connection." };
@@ -210,7 +210,7 @@ export async function resendOtp(email: string, mode: OtpAuthMode, registrationDe
   }
 
   try {
-    await retryMsg91WidgetOtp();
+    await retryMsg91WidgetOtp(normalizedEmail, mode);
     return { success: true, phone: normalizedEmail, role: "farmer", isExistingUser: false, expiresInSeconds: 15 * 60, resendAfterSeconds: 15, messageHi: "OTP दोबारा भेजने का अनुरोध स्वीकार हुआ है। ईमेल जांचें।", messageEn: "The resend request was accepted. Check your email." };
   } catch {
     return { success: false, phone: normalizedEmail, role: "farmer", isExistingUser: false, error: "network_error", messageHi: "नेटवर्क त्रुटि: कृपया इंटरनेट कनेक्शन जांचें।", messageEn: "Network error. Please try again." };
@@ -219,6 +219,7 @@ export async function resendOtp(email: string, mode: OtpAuthMode, registrationDe
 
 /** Abandon the browser's pending OTP request without verifying or resending it. */
 export async function cancelPendingOtp(): Promise<boolean> {
+  clearMsg91WidgetOtpRequest();
   try {
     const response = await fetch("/api/auth/otp", {
       method: "POST",
