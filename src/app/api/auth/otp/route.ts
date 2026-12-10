@@ -4,14 +4,14 @@ import { createServerClient } from "@supabase/ssr";
 import { NextRequest, NextResponse } from "next/server";
 import { isOtpAuthMode, otpModeMatches, type OtpAuthMode } from "@/lib/auth/otpMode";
 import { validateFarmerRegistration } from "@/lib/auth/farmerRegistrationValidation.mjs";
-import { createMsg91WidgetRequest, isSuccessfulMsg91WidgetResponse } from "@/lib/auth/msg91Widget.mjs";
+import { createMsg91AccessTokenVerificationRequest, createMsg91WidgetRequest, isSuccessfulMsg91WidgetResponse } from "@/lib/auth/msg91Widget.mjs";
 import { isTrustedOrigin } from "@/lib/auth/trustedOrigin.mjs";
 
 export const runtime = "nodejs";
 
 const STATE_COOKIE = "yantriq_msg91_email_otp";
 const OTP_TTL_SECONDS = 15 * 60;
-const RESEND_SECONDS = 10;
+const RESEND_SECONDS = 15;
 interface Msg91Diagnostic {
   stage: string;
   httpStatus: number;
@@ -36,7 +36,7 @@ class LocalAuthError extends Error {
 interface OtpState {
   email: string;
   mode: OtpAuthMode;
-  reqId: string;
+  reqId?: string;
   expiresAt: number;
   lastSentAt: number;
 }
@@ -139,9 +139,7 @@ function readState(req: NextRequest, authKey: string): OtpState | null {
     if (
       !normalizeEmail(parsed.email) ||
       !isOtpAuthMode(parsed.mode) ||
-      typeof parsed.reqId !== "string" ||
-      parsed.reqId.length < 1 ||
-      parsed.reqId.length > 2048 ||
+      (parsed.reqId !== undefined && (typeof parsed.reqId !== "string" || parsed.reqId.length < 1 || parsed.reqId.length > 2048)) ||
       !Number.isFinite(parsed.expiresAt) ||
       !Number.isFinite(parsed.lastSentAt) ||
       parsed.expiresAt <= Date.now()
@@ -158,15 +156,10 @@ async function msg91Post(
   body: Record<string, string>
 ): Promise<Record<string, unknown> & { _httpStatus: number }> {
   const request = createMsg91WidgetRequest(path, authKey, body);
-  const response = await fetch(request.url, {
-    ...request.init,
-    signal: AbortSignal.timeout(12000),
-  });
+  const response = await fetch(request.url, { ...request.init, signal: AbortSignal.timeout(12000) });
   const rawBody = await response.text();
   let result: unknown;
-  try {
-    result = JSON.parse(rawBody);
-  } catch {
+  try { result = JSON.parse(rawBody); } catch {
     throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, `msg91.${path}`));
   }
   if (!result || typeof result !== "object" || Array.isArray(result)) {
@@ -177,6 +170,27 @@ async function msg91Post(
     throw new Msg91RequestError(makeMsg91Diagnostic(response.status, data, rawBody, authKey, false, `msg91.${path}`));
   }
   return { ...data, _httpStatus: response.status };
+}
+
+async function verifyMsg91AccessToken(accessToken: string, authKey: string): Promise<Record<string, unknown>> {
+  const request = createMsg91AccessTokenVerificationRequest(authKey, accessToken);
+  const response = await fetch(request.url, {
+    ...request.init,
+    signal: AbortSignal.timeout(12000),
+  });
+  const rawBody = await response.text();
+  let data: unknown;
+  try { data = JSON.parse(rawBody); } catch {
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, "msg91.verifyAccessToken"));
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, null, rawBody, authKey, false, "msg91.verifyAccessToken"));
+  }
+  const result = data as Record<string, unknown>;
+  if (!isSuccessfulMsg91WidgetResponse(response.ok, result)) {
+    throw new Msg91RequestError(makeMsg91Diagnostic(response.status, result, rawBody, authKey, false, "msg91.verifyAccessToken"));
+  }
+  return result;
 }
 
 function setStateCookie(response: NextResponse, value: string, maxAge: number) {
@@ -378,6 +392,55 @@ export async function POST(req: NextRequest) {
   try {
     const action = body?.action;
 
+    if (action === "widgetStart") {
+      const email = normalizeEmail(body?.email);
+      const mode = body?.mode;
+      if (!email) return NextResponse.json({ success: false, error: "invalid_email" }, { status: 400 });
+      if (!isOtpAuthMode(mode)) return NextResponse.json({ success: false, error: "invalid_mode" }, { status: 400 });
+      if (mode === "register" && !validateFarmerRegistration(body?.registrationDetails).value) {
+        return NextResponse.json({ success: false, error: "registration_details_invalid" }, { status: 400 });
+      }
+      const state: OtpState = { email, mode, expiresAt: Date.now() + OTP_TTL_SECONDS * 1000, lastSentAt: Date.now() };
+      const result = NextResponse.json({ success: true, expiresInSeconds: OTP_TTL_SECONDS, resendAfterSeconds: RESEND_SECONDS });
+      setStateCookie(result, signState(state, config.authKey), OTP_TTL_SECONDS);
+      return result;
+    }
+
+    if (action === "widgetVerify") {
+      const state = readState(req, config.authKey);
+      if (!state) return NextResponse.json({ success: false, error: "otp_expired" }, { status: 400 });
+      const mode = body?.mode;
+      if (!isOtpAuthMode(mode) || !otpModeMatches(state.mode, mode)) {
+        return NextResponse.json({ success: false, error: "otp_mode_mismatch" }, { status: 409 });
+      }
+      const accessToken = typeof body?.accessToken === "string" ? body.accessToken : "";
+      if (!accessToken || accessToken.length > 20000) {
+        return NextResponse.json({ success: false, error: "msg91_access_token_missing" }, { status: 400 });
+      }
+      const verified = await verifyMsg91AccessToken(accessToken, config.authKey);
+      const verifiedEmail = normalizeEmail(verified.message);
+      if (!verifiedEmail || verifiedEmail !== state.email) {
+        throw new LocalAuthError("verified_email_mismatch", "MSG91 token verification did not confirm the requested email.", "msg91.verifyAccessToken");
+      }
+      const supabaseConfig = requiredSupabaseConfig(config);
+      if (state.mode === "register") {
+        const registration = validateFarmerRegistration(body?.registrationDetails);
+        if (!registration.value) {
+          return NextResponse.json({ success: false, error: "registration_details_invalid" }, { status: 400 });
+        }
+        await createFarmerAccount(supabaseConfig, verifiedEmail, registration.value);
+        const result = NextResponse.json({ success: true, registrationComplete: true });
+        clearStateCookie(result);
+        return result;
+      }
+      const cookieChanges: Array<{ name: string; value: string; options?: any }> = [];
+      const session = await createAuthenticatedLoginSession(req, supabaseConfig, verifiedEmail, cookieChanges);
+      const result = NextResponse.json({ success: true, session });
+      for (const cookie of cookieChanges) result.cookies.set(cookie.name, cookie.value, cookie.options);
+      clearStateCookie(result);
+      return result;
+    }
+
     if (action === "send") {
       const email = normalizeEmail(body?.email);
       if (!email) return NextResponse.json({ success: false, error: "invalid_email" }, { status: 400 });
@@ -429,6 +492,9 @@ export async function POST(req: NextRequest) {
       }
       const waitSeconds = Math.max(0, Math.ceil((state.lastSentAt + RESEND_SECONDS * 1000 - Date.now()) / 1000));
       if (waitSeconds > 0) return NextResponse.json({ success: false, error: "resend_too_soon", retryAfterSeconds: waitSeconds, ...localDiagnostic("resend_too_soon", "local.resend_limit", "The configured resend interval has not elapsed yet.") }, { status: 429 });
+      if (!state.reqId) {
+        return NextResponse.json({ success: false, error: "otp_request_not_resendable", ...localDiagnostic("otp_request_not_resendable", "local.otp_resend", "This OTP was issued by the browser widget and must be resent through the widget.") }, { status: 400 });
+      }
       await msg91Post("retryOtp", config.authKey, { widgetId: config.widgetId, reqId: state.reqId });
       const updated = { ...state, lastSentAt: Date.now() };
       const result = NextResponse.json({ success: true, mode: state.mode, resendAfterSeconds: RESEND_SECONDS, expiresInSeconds: Math.max(0, Math.floor((state.expiresAt - Date.now()) / 1000)) });
@@ -455,6 +521,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: "registration_details_invalid", ...localDiagnostic("registration_details_invalid", "local.profile_validation", "Complete every farmer registration field with valid values.") }, { status: 400 });
       }
 
+      if (!state.reqId) {
+        return NextResponse.json({ success: false, error: "otp_request_not_verifiable", ...localDiagnostic("otp_request_not_verifiable", "local.otp_verify", "This OTP was issued by the browser widget and must be verified through the widget access-token flow.") }, { status: 400 });
+      }
       const verification = await msg91Post("verifyOtp", config.authKey, { widgetId: config.widgetId, reqId: state.reqId, otp });
       // MSG91 consumes this request ID once it accepts the OTP. Never leave a
       // retryable cookie behind if a later verification/session step fails.
